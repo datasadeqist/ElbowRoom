@@ -208,20 +208,46 @@ let categories: [Category] = [
         e["PROJECT_DIR"] = projectDir; e["MOLE"] = useMole ? "1" : "0"
         p.environment = e.merging(env) { $1 }
         let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
-        FileManager.default.createFile(atPath: logPath, contents: nil)
-        let log = FileHandle(forWritingAtPath: logPath)
+        let log = LogSink(path: logPath)
         let buf = LineBuffer()
         pipe.fileHandleForReading.readabilityHandler = { h in
             let d = h.availableData; guard !d.isEmpty else { return }
-            log?.write(d)
+            _ = log.write(d)   // a no-op once the log is closed, never fatal
             let lines = buf.feed(d)
             DispatchQueue.main.async { lines.forEach(line) }
         }
         p.terminationHandler = { _ in
-            pipe.fileHandleForReading.readabilityHandler = nil; try? log?.close()
-            DispatchQueue.main.async { done() }
+            // The script's last lines can still be in the pipe when it ends (and Mole's helpers
+            // may write after it): read on for a second before closing, then report done.
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
+                pipe.fileHandleForReading.readabilityHandler = nil; log.close()
+                DispatchQueue.main.async { done() }
+            }
         }
         do { try p.run(); return p } catch { done(); return nil }
+    }
+}
+
+/// The script's log file. The pipe's reader and the termination handler run on different
+/// threads, so writes and the close share one lock: the old `FileHandle.write(_:)` raised an
+/// uncaught exception when a last chunk landed on a closed file, and that ended the app.
+final class LogSink: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handle: FileHandle?
+    init(path: String) {
+        FileManager.default.createFile(atPath: path, contents: nil)
+        handle = FileHandle(forWritingAtPath: path)
+    }
+    /// Appends `d`; false once the log is closed. A failed write is ignored, never fatal.
+    func write(_ d: Data) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let h = handle else { return false }
+        try? h.write(contentsOf: d)
+        return true
+    }
+    func close() {
+        lock.lock(); defer { lock.unlock() }
+        try? handle?.close(); handle = nil
     }
 }
 
