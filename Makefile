@@ -6,19 +6,26 @@ MIN      := 26.0
 # remembers across rebuilds, sign with your own certificate: make install SIGN="Apple Development: Name (TEAMID)"
 # Use a certificate that is still valid: macOS blocks apps signed with a revoked one as malware.
 SIGN     ?= -
+SWIFT    := -parse-as-library Sources/ElbowRoom.swift Sources/Smart.swift
 
-.PHONY: build install uninstall clean
+.PHONY: build test install uninstall clean
 
 # Universal app: Apple silicon and Intel.
 build:
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources build/obj
-	swiftc -O -target arm64-apple-macos$(MIN) Sources/ElbowRoom.swift -o build/obj/ElbowRoom-arm64
-	swiftc -O -target x86_64-apple-macos$(MIN) Sources/ElbowRoom.swift -o build/obj/ElbowRoom-x86_64
+	swiftc -O -target arm64-apple-macos$(MIN) $(SWIFT) -o build/obj/ElbowRoom-arm64
+	swiftc -O -target x86_64-apple-macos$(MIN) $(SWIFT) -o build/obj/ElbowRoom-x86_64
 	lipo -create build/obj/ElbowRoom-arm64 build/obj/ElbowRoom-x86_64 -output $(APP)/Contents/MacOS/ElbowRoom
 	cp Sources/Info.plist $(APP)/Contents/
-	cp Sources/cleanup.sh Sources/sweep-worktrees.sh $(APP)/Contents/Resources/
+	cp Sources/*.sh $(APP)/Contents/Resources/
 	chmod +x $(APP)/Contents/Resources/*.sh
 	codesign --force --sign "$(SIGN)" $(APP)
+
+# Both only touch a temporary folder.
+test:
+	mkdir -p build/obj
+	swiftc Sources/Smart.swift Tests/main.swift -o build/obj/tests && build/obj/tests
+	bash Tests/scripts.sh
 
 install: build
 	-pkill -x ElbowRoom

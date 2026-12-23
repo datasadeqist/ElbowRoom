@@ -3,19 +3,25 @@
 # and never reads macOS-protected folders unless asked:
 #   PROJECT_DIR=/path  folder with your git projects (macOS may ask once if it is on the Desktop)
 #   MOLE=1             Mole deep clean, if Mole is installed (may ask for other apps' data)
-# DRY=1 prints "@est <key> <KB>" per category. Otherwise CATS="a,b" picks categories
+# DRY=1 prints "@est <key> <KB>" per category, or "@busy <key> <KB>" while it is in use and would be
+# skipped, plus "@review" lines for big folders it never cleans. Otherwise CATS="a,b" picks categories
 # and "@step <key>" marks progress. A category in use is skipped.
 set -u
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 DRY="${DRY:-0}"; CATS=",${CATS:-},"; MOLE="${MOLE:-0}"
 H="$HOME"; PROJ="${PROJECT_DIR:-}"; PROJ=${PROJ%/}; CODE=0; [ -n "$PROJ" ] && [ -d "$PROJ" ] && CODE=1
-SWEEP="$(cd "$(dirname "$0")" && pwd)/sweep-worktrees.sh"
+HERE="$(cd "$(dirname "$0")" && pwd)"; SWEEP="$HERE/sweep-worktrees.sh"
+. "$HERE/private-files.sh" && type private_names >/dev/null || { echo "private-files.sh is missing or broken; nothing cleaned"; exit 1; }
 WT_PATHS=""
 busy() { pgrep -fq "$1"; }
 sumkb() { awk '{s+=$1} END{print s+0}'; }
 want() { [ "$DRY" = 1 ] || [[ "$CATS" == *",$1,"* ]]; }
 est() { echo "@est $1 $2"; }
 step() { echo "@step $1"; }
+inuse() { [ "$DRY" = 1 ] && echo "@busy $1 $2"; }
+review() { [ "$2" -ge 976563 ] && printf '@review\t%s\t%s\t%s\n' "$1" "$2" "$3"; }   # 1 GB and up: name, KB, path
+kb() { du -sk "$@" 2>/dev/null | sumkb; }
+remove_list() { while IFS= read -r x; do [ -n "$x" ] && rm -rf "$x" && echo "  removed $x"; done; }
 old_files() { find "$@" -type f -mtime +7 2>/dev/null; }   # untouched for a week
 
 # 1. App caches older than a week. com.apple.* is skipped: macOS manages it and some of it is protected.
@@ -28,7 +34,7 @@ caches() {
 # 2. Log files older than a week.
 logs() {
   if [ "$DRY" = 1 ]; then est logs "$(old_files "$H/Library/Logs" -print0 | xargs -0 du -k 2>/dev/null | sumkb)"
-  else step logs; old_files "$H/Library/Logs" ! -name ElbowRoom.log -delete; fi
+  else step logs; old_files "$H/Library/Logs" ! -name 'ElbowRoom*.log' -delete; fi
 }
 
 # 3. Download caches of developer tools (npm, npx, Homebrew, pnpm).
@@ -49,7 +55,7 @@ devcaches() {
 # 4. Xcode build files.
 xcode() {
   local dd="$H/Library/Developer/Xcode/DerivedData"; [ -d "$dd" ] || return
-  if busy xcodebuild || busy 'Xcode.app/Contents/MacOS/Xcode'; then [ "$DRY" = 1 ] && est xcode 0; return; fi
+  if busy xcodebuild || busy 'Xcode.app/Contents/MacOS/Xcode'; then inuse xcode "$(kb "$dd")"; return; fi
   if [ "$DRY" = 1 ]; then est xcode "$(du -sk "$dd" | sumkb)"; else step xcode; rm -rf "$dd"; fi
 }
 
@@ -57,7 +63,7 @@ xcode() {
 simulators() {
   [ -d "$H/Library/Developer/CoreSimulator/Devices" ] && command -v xcrun >/dev/null || return
   if busy xcodebuild || busy Simulator.app || xcrun simctl list devices booted 2>/dev/null | grep -q Booted; then
-    [ "$DRY" = 1 ] && est simulators 0; return; fi
+    inuse simulators "$(kb "$H"/Library/Developer/CoreSimulator/Devices/*/data)"; return; fi
   if [ "$DRY" = 1 ]; then est simulators "$(du -sk "$H"/Library/Developer/CoreSimulator/Devices/*/data 2>/dev/null | sumkb)"
   else step simulators; xcrun simctl delete unavailable; xcrun simctl erase all; fi
 }
@@ -80,7 +86,7 @@ webbuild() {
   [ -n "$WT_PATHS" ] && list=$(echo "$list" | grep -vF "$WT_PATHS")
   list=$(echo "$list" | grep .) || return
   if [ "$DRY" = 1 ]; then est webbuild "$(echo "$list" | tr '\n' '\0' | xargs -0 du -sk 2>/dev/null | sumkb)"
-  else step webbuild; echo "$list" | tr '\n' '\0' | xargs -0 rm -rf; fi
+  else step webbuild; echo "$list" | remove_list; fi
 }
 
 # 6b. Installed packages (node_modules) in project copies that are kept but untouched for a week
@@ -100,33 +106,116 @@ deps() {
   done
   list=$(echo "$list" | grep .) || return
   if [ "$DRY" = 1 ]; then est deps "$(echo "$list" | tr '\n' '\0' | xargs -0 du -sk 2>/dev/null | sumkb)"
-  else step deps; echo "$list" | tr '\n' '\0' | xargs -0 rm -rf; fi
+  else step deps; echo "$list" | remove_list; fi
 }
 
-# 7. Old project copies (git worktrees): all work committed and pushed, nothing running
+# 7. Old project copies (git worktrees): all work committed and pushed or merged, nothing running
 #    inside, no Claude Code conversation using it in the last 4 hours. See sweep-worktrees.sh.
 worktrees() {
   [ "$CODE" = 1 ] && [ -f "$SWEEP" ] || return
   local out; out=$(ROOT="$PROJ" NO_FETCH=$DRY WINDOW_MIN=240 bash "$SWEEP" $([ "$DRY" = 1 ] || echo --apply))
-  echo "$out" | grep -E '^(DEL|WOULD|FAIL)|summary'
+  echo "$out" | grep -E '^(DEL|WOULD|FAIL|@wt)|summary'
   if [ "$DRY" = 1 ]; then
     local paths; paths=$(echo "$out" | sed -n 's/^WOULD DELETE  //p'); WT_PATHS=$paths
     est worktrees "$( [ -n "$paths" ] && echo "$paths" | tr '\n' '\0' | xargs -0 du -sk 2>/dev/null | sumkb || echo 0)"
   fi
 }
 
-# 8. Mole deep clean (optional).
+# 8. Tool caches in ~/.cache. A tool's folder goes only when nothing in it was read or written for
+#    two weeks, no process runs inside it, and it holds no sign-in token or key.
+idle() { [ -z "$(find "$1" -type f \( -mtime -"$2" -o -atime -"$2" \) -print -quit 2>/dev/null)" ]; }
+running_in() { echo "$USED" | awk -v d="$1" '$0 == d || index($0, d "/") == 1 {f=1; exit} END {exit !f}'; }
+toolcaches() {
+  local d list=""; USED=$(cwds)
+  for d in "$H"/.cache/*/; do
+    d=${d%/}; [ -d "$d" ] && [ ! -L "$d" ] || continue
+    running_in "$d" && continue
+    idle "$d" 14 || continue
+    find "$d" -maxdepth 4 -type f 2>/dev/null | grep -Eiq '/[^/]*(token|auth)[^/]*$' && continue
+    [ -n "$(find "$d" -type f 2>/dev/null | private_names | head -1)" ] && continue
+    list+=$'\n'"$d"
+  done
+  CACHE_PATHS=$list
+  list=$(echo "$list" | grep .) || return
+  if [ "$DRY" = 1 ]; then est toolcaches "$(echo "$list" | tr '\n' '\0' | xargs -0 du -sk 2>/dev/null | sumkb)"
+  else step toolcaches; echo "$list" | remove_list; fi
+}
+
+# 9. Scratch folders of finished Claude Code background jobs (~/.claude/jobs/*/tmp), idle for 3 days.
+#    Kept when a git copy inside has work that is not on a remote, or there is a private file.
+#    The job's own record stays. Off by default in the app: scratch files cannot be rebuilt.
+repo_saved() {
+  local g="/usr/bin/git --no-optional-locks -C"
+  [ -d "$1/.git" ] || return 1   # a worktree of another project: the worktrees step decides about it
+  local st; st=$($g "$1" status --porcelain 2>/dev/null) || return 1
+  [ -z "$st" ] && [ -z "$($g "$1" stash list 2>/dev/null)" ] || return 1
+  local ahead; ahead=$($g "$1" log --oneline --max-count=1 HEAD --branches --tags --not --remotes 2>/dev/null) || return 1
+  [ -z "$ahead" ]
+}
+job_done() {
+  local d=$1 g
+  [ -d "$d/tmp" ] && [ ! -L "$d/tmp" ] && [ -n "$(ls -A "$d/tmp" 2>/dev/null)" ] || return 1
+  [ "$(plutil -extract state raw -o - "$d/state.json" 2>/dev/null)" = "done" ] || return 1
+  [ -z "$(find "$d/state.json" -mtime -3)" ] && [ -z "$(find "$d/tmp" -mtime -3 -print -quit 2>/dev/null)" ] || return 1
+  running_in "$d" && return 1
+  [ -n "$(find "$d/tmp" -name node_modules -prune -o -type f -print 2>/dev/null | private_names | head -1)" ] && return 1
+  while IFS= read -r g; do repo_saved "${g%/.git}" || return 1; done \
+    < <(find "$d/tmp" -name node_modules -prune -o -name .git -print -prune 2>/dev/null)
+}
+claudejobs() {
+  [ -d "$H/.claude/jobs" ] || return
+  local d list=""; USED=$(cwds)
+  for d in "$H"/.claude/jobs/*/; do d=${d%/}; job_done "$d" && list+=$'\n'"$d/tmp"; done
+  JOB_PATHS=$list
+  list=$(echo "$list" | grep .) || return
+  if [ "$DRY" = 1 ]; then est claudejobs "$(echo "$list" | tr '\n' '\0' | xargs -0 du -sk 2>/dev/null | sumkb)"
+  else step claudejobs; echo "$list" | remove_list; fi
+}
+
+# 10. Mole deep clean (optional). What the rows above already count is left out of its size.
+# ponytail: Mole's share of ~/Library/Caches can still overlap the App caches row, which is small.
 mole() {
   [ "$MOLE" = 1 ] && command -v mo >/dev/null || return
   if [ "$DRY" = 1 ]; then
-    est mole "$(mo clean --dry-run </dev/null 2>&1 | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' | awk '/Potential space:/{v=$3; n=v+0; u=v
-      gsub(/[0-9.]/,"",u); m=(u=="GB")?1048576:(u=="MB")?1024:(u=="KB")?1:0; printf "%d", n*m}')"
+    local list="$H/.config/mole/clean-list.txt" start out; start=$(date +%s)
+    out=$(mo clean --dry-run </dev/null 2>&1 | sed $'s/\x1b\\[[0-9;]*[a-zA-Z]//g')
+    if [ "$(stat -f %m "$list" 2>/dev/null || echo 0)" -ge "$start" ]; then est mole "$(mole_kb "$list")"
+    else est mole "$(echo "$out" | awk '/Potential space:/{v=$3; n=v+0; u=v
+      gsub(/[0-9.]/,"",u); m=(u=="GB")?1048576:(u=="MB")?1024:(u=="KB")?1:0; printf "%d", n*m}')"; fi
   else step mole; mo clean </dev/null >/dev/null 2>&1; fi
 }
+# Adds up a Mole preview list ("/path  # 12.3MB") without the folders other rows cover.
+mole_kb() {
+  awk -v h="$H" -v p="$PROJ" 'BEGIN {
+      n = split("/Library/Logs/|/Library/Developer/Xcode/DerivedData|/Library/Developer/CoreSimulator/Devices|/.npm|/Library/Caches/Homebrew|/Library/pnpm|/.cache/|/.claude/jobs/", c, "|") }
+    /^\// && (i = index($0, "  # ")) {
+      path = substr($0, 1, i - 1); v = substr($0, i + 4)
+      for (k = 1; k <= n; k++) if (index(path, h c[k]) == 1) next
+      if (p != "" && index(path, p "/") == 1) next
+      m = (v ~ /^[0-9.]+ ?TB/) ? 1073741824 : (v ~ /^[0-9.]+ ?GB/) ? 1048576 : (v ~ /^[0-9.]+ ?MB/) ? 1024 : (v ~ /^[0-9.]+ ?KB/) ? 1 : 0
+      s += (v + 0) * m }
+    END { printf "%d", s }' "$1"
+}
 
+# Big folders worth a look. Only measured, never cleaned.
+review_all() {
+  local d k all
+  [ -d "$H/Library/Developer/Xcode/Archives" ] && review "Xcode archives" "$(kb "$H/Library/Developer/Xcode/Archives")" "$H/Library/Developer/Xcode/Archives"
+  # Another app's data: macOS may ask, so only with Mole on, which already needs that access.
+  d="$H/Library/Containers/com.docker.docker"; [ "$MOLE" = 1 ] && [ -d "$d" ] && review "Docker" "$(kb "$d")" "$d"
+  while read -r k d; do
+    echo "$CACHE_PATHS" | grep -qxF "$d" || review "${d##*/} cache" "$k" "$d"
+  done < <(du -sk "$H"/.cache/*/ 2>/dev/null | sed 's#/$##')
+  while read -r k d; do
+    echo "$JOB_PATHS" | grep -qxF "$d" || review "Claude job ${d%/tmp}" "$k" "$d"
+  done < <(du -sk "$H"/.claude/jobs/*/tmp 2>/dev/null) | sed "s#Claude job $H/.claude/jobs/#Claude job #"
+}
+
+CACHE_PATHS=""; JOB_PATHS=""
 echo "== ElbowRoom $(date '+%F %T') $([ "$DRY" = 1 ] && echo PREVIEW || echo "CLEAN $CATS")"
-ALL="caches logs devcaches xcode simulators worktrees webbuild deps mole"
+ALL="caches logs devcaches xcode simulators worktrees webbuild deps toolcaches claudejobs mole"
 RUN=""; for c in $ALL; do want $c && RUN="$RUN $c"; done
 echo "@total $(echo $RUN | wc -w | tr -d ' ')"
 for c in $RUN; do [ "$DRY" = 1 ] && echo "@check $c"; $c; [ "$DRY" = 1 ] || echo "@done $c"; done
+[ "$DRY" = 1 ] && review_all
 echo "== done"
