@@ -69,6 +69,15 @@ ok "idle cache goes" "[ ! -e '$C/idle' ]"; ok "used and signed-in caches stay" "
 ok "finished jobs go, their records stay" "[ ! -e '$J/done/tmp' ] && [ ! -e '$J/pushed/tmp' ] && [ -f '$J/done/state.json' ]"
 for n in recent working unpushed key; do ok "job $n stays" "[ -e '$J/$n/tmp/f' ]"; done
 
+# Build folders in the temporary folder.
+B="$T/tmp"; mkdir -p "$B"/{xcode,open,new,noplist}/Build "$B"/work/swift "$B"/notes
+for n in xcode open new; do plutil -create xml1 "$B/$n/info.plist"; plutil -insert WorkspacePath -string /x "$B/$n/info.plist"; done
+touch "$B/work/swift/build.db" "$B/work/swift/workspace-state.json" "$B/work/keep.txt" "$B/notes/build.db" "$B/open/log"
+ln -s "$R" "$B/link"; find "$B" -exec touch -h -t "$OLD" {} +; touch "$B/new/Build/x"
+exec 9< "$B/open/log"; clean CATS=tmpbuilds TMP_ROOT="$B" >/dev/null; exec 9<&-
+ok "old builds go" "[ ! -e '$B/xcode' ] && [ ! -e '$B/work/swift' ]"
+for n in open new noplist notes work/keep.txt link; do ok "temp $n stays" "[ -e '$B/$n' ]"; done
+
 # Mole's preview without what other rows count.
 printf '%s\n' '# head' "$HOME/Library/Developer/Xcode/DerivedData/x  # 98GB" "$HOME/Library/Caches/foo  # 2MB" "$HOME/.npm/_logs  # 5MB" '/opt/x  # 10KB' > "$T/list"
 eval "$(sed -n '/^mole_kb() {/,/^}/p' "$SRC/cleanup.sh")"; H="$HOME"; PROJ="$P"

@@ -21,6 +21,8 @@ let categories: [Category] = [
           help: "Copies of tools downloaded by npm, Homebrew and pnpm. Downloaded again when needed."),
     .init(key: "xcode", name: "Xcode builds", icon: "hammer.fill",
           help: "Build files Xcode makes. Rebuilt the next time you build an app."),
+    .init(key: "tmpbuilds", name: "Temporary builds", icon: "clock.badge.xmark.fill",
+          help: "Xcode and Swift builds left in the hidden temporary folder, untouched for 4 hours. Rebuilt when needed."),
     .init(key: "simulators", name: "iPhone simulators", icon: "iphone",
           help: "Apps and data inside test iPhones. The simulators stay and start fresh."),
     .init(key: "worktrees", name: "Old project copies", icon: "folder.fill.badge.minus",
@@ -38,7 +40,7 @@ let categories: [Category] = [
           help: "Mole's full cache sweep. May ask to access other apps' data."),
 ]
 /// Rebuilt or downloaded again on their own, so these may be cleaned without asking when the disk is nearly full.
-let safest = ["xcode", "devcaches", "webbuild"]
+let safest = ["xcode", "tmpbuilds", "devcaches", "webbuild"]
 
 /// One process from `top`. `mem` is the footprint Activity Monitor shows (RSS from ps misses compressed memory).
 struct ProcSample: Sendable { let pid: Int32; let name: String; let mem: Int64; let cpu: Double; let user: String }
