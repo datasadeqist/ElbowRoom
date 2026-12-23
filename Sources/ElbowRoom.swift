@@ -34,6 +34,29 @@ let categories: [Category] = [
           help: "Mole's full cache sweep. May ask to access other apps' data."),
 ]
 
+/// One process from `top`. `mem` is the footprint Activity Monitor shows (RSS from ps misses compressed memory).
+struct ProcSample: Sendable { let pid: Int32; let name: String; let mem: Int64; let cpu: Double; let user: String }
+
+struct Hog: Identifiable {
+    let pid: Int32, name: String, detail: String
+    let daemon: Bool, mine: Bool
+    var id: Int32 { pid }
+}
+
+/// System helpers that are small when healthy and only grow when stuck. Restarting them is safe: the system starts them again.
+let daemons: [String: String] = [
+    "fseventsd": "Tracks file changes for every app. Grows when lots of files change, like builds in many project folders.",
+    "mds_stores": "Spotlight's index. Grows while it indexes lots of new files, like project folders.",
+    "mds": "Spotlight's index server.",
+    "mdworker_shared": "Spotlight reading files to index them.",
+    "corespotlightd": "Spotlight's index for apps.",
+]
+let daemonLimit: Int64 = 1 * GB     // a healthy fseventsd or mds_stores is a few hundred MB
+let processLimit: Int64 = 4 * GB
+let cpuLimit = 90.0                 // percent, for cpuChecks checks in a row (one a minute)
+let cpuChecks = 3
+let ignoredProcs: Set<String> = ["kernel_task", "top", "ElbowRoom"]   // nothing to act on
+
 @MainActor final class Model: ObservableObject {
     @AppStorage("warnGB") var warnGB = 30
     @AppStorage("autoClean") var autoClean = false
@@ -69,8 +92,115 @@ let categories: [Category] = [
     @Published var freedFrom = ""           // "From old logs and download caches"                // menu bar shows "Freed X" for 30 s         // shows the "Freed X" banner until the next clean
     @Published var result = ""
     @Published var showSettings = false
+    @Published var hogs: [Hog] = []
+    private var hotChecks: [Int32: Int] = [:]   // checks in a row each process was over cpuLimit
+    private var sampling = false
     var onChange: () -> Void = {}
     private var scanProcess: Process?
+
+    /// Looks for processes using unusual memory or CPU. Off the main thread: `top` takes about a second.
+    /// `minute` is true for the once-a-minute check; only those count toward the CPU streak.
+    func checkProcesses(minute: Bool = false) {
+        guard !sampling else { return }
+        sampling = true
+        DispatchQueue.global(qos: .utility).async {
+            let s = Model.sample()
+            let suspects = s.filter { $0.mem >= daemonLimit || $0.cpu >= cpuLimit }.map(\.pid)
+            let args = Model.commands(suspects)
+            DispatchQueue.main.async { [weak self] in self?.apply(s, args, minute: minute) }
+        }
+    }
+
+    private func apply(_ s: [ProcSample], _ args: [Int32: String], minute: Bool) {
+        sampling = false
+        if minute {
+            var hot: [Int32: Int] = [:]
+            for p in s where p.cpu >= cpuLimit { hot[p.pid] = (hotChecks[p.pid] ?? 0) + 1 }
+            hotChecks = hot
+        }
+        let me = NSUserName(), home = NSHomeDirectory()
+        hogs = s.compactMap { p -> Hog? in
+            guard !ignoredProcs.contains(p.name) else { return nil }
+            let help = daemons[p.name]
+            let bigMem = p.mem >= (help != nil ? daemonLimit : processLimit)
+            let hotCPU = (hotChecks[p.pid] ?? 0) >= cpuChecks
+            guard bigMem || hotCPU else { return nil }
+            var what = [String]()
+            if bigMem { what.append("Using \(fmt(p.mem))") }
+            if hotCPU { what.append("\(Int(p.cpu))% CPU for \(cpuChecks)+ minutes") }
+            let about = help ?? (args[p.pid] ?? "").replacingOccurrences(of: home, with: "~")
+            return Hog(pid: p.pid, name: p.name, detail: (what + [about]).filter { !$0.isEmpty }.joined(separator: " · "),
+                       daemon: help != nil, mine: p.user == me)
+        }.prefix(5).map { $0 }
+        onChange()
+    }
+
+    /// Restarts a stuck system helper. Asks for the admin password; the system starts it again on its own.
+    func restart(_ h: Hog) {
+        guard daemons[h.name] != nil else { return }   // only names from the fixed list reach the shell
+        hidePanel()
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = Model.output("/usr/bin/osascript",
+                             ["-e", "do shell script \"/usr/bin/killall \(h.name)\" with administrator privileges"])
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.checkProcesses() }
+        }
+    }
+
+    /// Asks the process to quit (SIGTERM), after a confirmation: it may hold unsaved work.
+    func quit(_ h: Hog) {
+        hidePanel()
+        NSApp.activate()
+        let a = NSAlert()
+        a.messageText = "Quit \(h.name)?"
+        a.informativeText = "Anything it hasn't saved is lost. Process \(h.pid)."
+        a.addButton(withTitle: "Quit"); a.addButton(withTitle: "Cancel")
+        a.buttons[0].hasDestructiveAction = true
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        kill(h.pid, SIGTERM)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.checkProcesses() }
+    }
+
+    nonisolated static func sample() -> [ProcSample] {
+        // Two samples one second apart: the first one's CPU column is always 0.
+        let lines = output("/usr/bin/top", ["-l", "2", "-s", "1", "-o", "mem", "-stats", "pid,command,mem,cpu,user"])
+            .split(separator: "\n")
+        guard let h = lines.lastIndex(where: { $0.hasPrefix("PID") }) else { return [] }
+        return lines[(h + 1)...].compactMap { l in
+            let f = l.split(separator: " ")   // pid, command (may have spaces), mem, cpu, user
+            guard f.count >= 5, let pid = Int32(f[0]), let cpu = Double(f[f.count - 2]) else { return nil }
+            return ProcSample(pid: pid, name: f[1..<(f.count - 3)].joined(separator: " "),
+                              mem: bytes(f[f.count - 3]), cpu: cpu, user: String(f[f.count - 1]))
+        }
+    }
+
+    /// "7048M+" -> bytes. top uses binary units and adds + or - when the value changed.
+    nonisolated static func bytes<S: StringProtocol>(_ s: S) -> Int64 {
+        let t = s.trimmingCharacters(in: CharacterSet(charactersIn: "+-"))
+        let unit: [Character: Double] = ["B": 1, "K": 0x1p10, "M": 0x1p20, "G": 0x1p30, "T": 0x1p40]
+        guard let u = t.last, let m = unit[u], let v = Double(t.dropLast()) else { return Int64(Double(t) ?? 0) }
+        return Int64(v * m)
+    }
+
+    /// Full command lines, to tell one `node` from another.
+    nonisolated static func commands(_ pids: [Int32]) -> [Int32: String] {
+        guard !pids.isEmpty else { return [:] }
+        var d: [Int32: String] = [:]
+        for l in output("/bin/ps", ["-o", "pid=,args=", "-p", pids.map(String.init).joined(separator: ",")]).split(separator: "\n") {
+            let t = l.drop { $0 == " " }
+            guard let sp = t.firstIndex(of: " "), let pid = Int32(t[..<sp]) else { continue }
+            d[pid] = String(t[t.index(after: sp)...])
+        }
+        return d
+    }
+
+    nonisolated static func output(_ path: String, _ args: [String]) -> String {
+        let p = Process(); p.executableURL = URL(fileURLWithPath: path); p.arguments = args
+        let pipe = Pipe(); p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return "" }
+        let d = pipe.fileHandleForReading.readDataToEndOfFile()   // read before waiting, or a full pipe blocks top
+        p.waitUntilExit()
+        return String(decoding: d, as: UTF8.self)
+    }
 
     var needsAccess: Bool {
         projectDir.isEmpty && FileManager.default.fileExists(atPath: NSHomeDirectory() + "/.gitconfig")
@@ -311,6 +441,10 @@ struct Panel: View {
         VStack(alignment: .leading, spacing: 6) {
             storage
             Divider().padding(.horizontal, 8)
+            if !m.showSettings && !m.hogs.isEmpty {
+                running
+                Divider().padding(.horizontal, 8)
+            }
             if m.showSettings { options } else { cleanup }
             Divider().padding(.horizontal, 8)
             PlainRow(title: m.showSettings ? "Done" : "Options…") { m.showSettings.toggle() }
@@ -369,6 +503,23 @@ struct Panel: View {
             Circle().fill(c).frame(width: 7, height: 7)
             Text(t).font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
         }
+    }
+
+    var running: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            header("Running hot")
+            ForEach(m.hogs) { h in
+                Row(icon: h.daemon ? "gearshape.2.fill" : "flame.fill", on: true, tint: .orange,
+                    title: h.name, subtitle: h.detail) {
+                    if h.daemon {
+                        Button("Restart") { m.restart(h) }.buttonStyle(.glass).controlSize(.small)
+                    } else if h.mine {
+                        Button("Quit…") { m.quit(h) }.buttonStyle(.glass).controlSize(.small)
+                    }
+                }
+            }
+        }
+        .padding(.bottom, 4)
     }
 
     var cleanup: some View {
@@ -518,9 +669,9 @@ final class AnchoredPanel: NSPanel {
         item.button?.target = self; item.button?.action = #selector(toggle)
         model.onChange = { [weak self] in self?.updateButton() }
         model.hidePanel = { [weak self] in self?.close() }
-        model.refreshFree(); model.scan()
+        model.refreshFree(); model.scan(); model.checkProcesses(minute: true)
         Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-            DispatchQueue.main.async { self?.model.refreshFree() }
+            DispatchQueue.main.async { self?.model.refreshFree(); self?.model.checkProcesses(minute: true) }
         }
     }
 
@@ -541,8 +692,16 @@ final class AnchoredPanel: NSPanel {
             title.append(NSAttributedString(string: "  "))
             title.append(NSAttributedString(attachment: att))
         }
+        let hot = model.hogs.count
+        if !model.cleaning && hot > 0 {
+            let att = NSTextAttachment(); att.image = badge("\(hot) hot")
+            att.bounds = NSRect(x: 0, y: -2.5, width: att.image!.size.width, height: att.image!.size.height)
+            title.append(NSAttributedString(string: "  "))
+            title.append(NSAttributedString(attachment: att))
+        }
         b.attributedTitle = title
         b.toolTip = "\(fmt(model.free)) empty" + (can >= 1 ? ", about \(fmt(model.selectedBytes)) more can be freed" : "")
+            + (hot > 0 ? ". Running hot: " + model.hogs.map(\.name).joined(separator: ", ") : "")
     }
 
     /// Small pill with the text cut out. Drawn on demand with the label color, so it follows light and dark menu bars.
@@ -565,7 +724,7 @@ final class AnchoredPanel: NSPanel {
 
     func open() {
         guard let b = item.button, let w = b.window, let screen = w.screen else { return }
-        model.refreshFree(); model.scanIfStale(); model.showSettings = false
+        model.refreshFree(); model.scanIfStale(); model.checkProcesses(); model.showSettings = false
         let icon = w.convertToScreen(b.convert(b.bounds, to: nil))
         let width: CGFloat = 310
         // The window is shadowRoom bigger on every side than the visible glass.

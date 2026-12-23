@@ -18,6 +18,7 @@ A tiny macOS menu bar app that shows how much disk space you have, how much more
 </p>
 
 - **Storage**: free space, a bar split into *used*, *can be freed* and *empty*, and a forecast such as "Filling about 12 GB a day, full in about 4 days".
+- **Running hot**: shown only when something is off. Lists a system helper such as `fseventsd` or Spotlight's `mds_stores` using more than 1 GB, any other process using more than 4 GB, or anything above 90% CPU for 3 minutes. **Restart** restarts a stuck system helper (it asks for your password; macOS starts it again). **Quit…** asks one of your own processes to quit, after a confirmation. The menu bar shows "1 hot" while there is something.
 - **Can be freed**: one row per kind of clutter, with its size and a one-line explanation. Click a row to include or skip it; ElbowRoom remembers your choice. Rows with nothing to clean are hidden.
 - **Free Up**: cleans the rows you have on, with a progress bar, a check mark per row, and a "Freed X GB" summary at the end.
 - **Options**: warning level, open at login, clean automatically when space runs low, your coding projects folder, and an optional [Mole](https://github.com/tw93/Mole) deep clean.
