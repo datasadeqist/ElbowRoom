@@ -12,7 +12,7 @@ DRY="${DRY:-0}"; CATS=",${CATS:-},"; MOLE="${MOLE:-0}"
 H="$HOME"; PROJ="${PROJECT_DIR:-}"; PROJ=${PROJ%/}; CODE=0; [ -n "$PROJ" ] && [ -d "$PROJ" ] && CODE=1
 HERE="$(cd "$(dirname "$0")" && pwd)"; SWEEP="$HERE/sweep-worktrees.sh"
 . "$HERE/private-files.sh" && type private_names >/dev/null || { echo "private-files.sh is missing or broken; nothing cleaned"; exit 1; }
-WT_PATHS=""
+WT_PATHS=""; TMP_ROOT="${TMP_ROOT:-/private/tmp}"
 busy() { pgrep -fq "$1"; }
 sumkb() { awk '{s+=$1} END{print s+0}'; }
 want() { [ "$DRY" = 1 ] || [[ "$CATS" == *",$1,"* ]]; }
@@ -57,6 +57,27 @@ xcode() {
   local dd="$H/Library/Developer/Xcode/DerivedData"; [ -d "$dd" ] || return
   if busy xcodebuild || busy 'Xcode.app/Contents/MacOS/Xcode'; then inuse xcode "$(kb "$dd")"; return; fi
   if [ "$DRY" = 1 ]; then est xcode "$(du -sk "$dd" | sumkb)"; else step xcode; rm -rf "$dd"; fi
+}
+
+# 4b. Xcode and Swift build folders left in the shared temporary folder, mostly by coding agents that
+#     build with their own -derivedDataPath or --scratch-path. Only folders with the marks of a build,
+#     yours, with no open file inside and nothing written for 4 hours.
+is_build() {
+  { [ -d "$1/Build" ] && plutil -extract WorkspacePath raw -o - "$1/info.plist" >/dev/null 2>&1; } ||   # DerivedData
+    { [ -f "$1/build.db" ] && [ -f "$1/workspace-state.json" ]; }                                       # SwiftPM
+}
+tmpbuilds() {
+  local d list="" open; open=$(lsof -Fn 2>/dev/null | sed -n 's/^n//p' | grep -F "$TMP_ROOT/")
+  while IFS= read -r d; do
+    is_build "$d" || continue
+    echo "$open" | awk -v d="$d/" 'index($0 "/", d) == 1 {f=1; exit} END {exit !f}' && continue
+    [ -n "$(find "$d" -mmin -240 -print -quit 2>/dev/null)" ] && continue
+    list+=$'\n'"$d"
+  done < <(find "$TMP_ROOT" -mindepth 1 -maxdepth 3 -type d -user "$(id -u)" 2>/dev/null)
+  TMP_PATHS=$list
+  list=$(echo "$list" | grep .) || return
+  if [ "$DRY" = 1 ]; then est tmpbuilds "$(echo "$list" | tr '\n' '\0' | xargs -0 du -sk 2>/dev/null | sumkb)"
+  else step tmpbuilds; echo "$list" | remove_list; fi
 }
 
 # 5. Apps and data inside iPhone simulators (the simulators stay).
@@ -203,6 +224,12 @@ review_all() {
   [ -d "$H/Library/Developer/Xcode/Archives" ] && review "Xcode archives" "$(kb "$H/Library/Developer/Xcode/Archives")" "$H/Library/Developer/Xcode/Archives"
   # Another app's data: macOS may ask, so only with Mole on, which already needs that access.
   d="$H/Library/Containers/com.docker.docker"; [ "$MOLE" = 1 ] && [ -d "$d" ] && review "Docker" "$(kb "$d")" "$d"
+  # Everything in the temporary folder that is big and stays, less the build folders counted above.
+  while read -r k d; do
+    [ "$k" -ge 976563 ] && [ "$d" != "$TMP_ROOT" ] || continue
+    while IFS= read -r t; do case "$t" in "$d"|"$d"/*) k=$((k - $(kb "$t")));; esac; done <<< "$TMP_PATHS"
+    review "Temporary: ${d##*/}" "$k" "$d"
+  done < <(du -xk -d1 "$TMP_ROOT" 2>/dev/null)
   while read -r k d; do
     echo "$CACHE_PATHS" | grep -qxF "$d" || review "${d##*/} cache" "$k" "$d"
   done < <(du -sk "$H"/.cache/*/ 2>/dev/null | sed 's#/$##')
@@ -211,9 +238,9 @@ review_all() {
   done < <(du -sk "$H"/.claude/jobs/*/tmp 2>/dev/null) | sed "s#Claude job $H/.claude/jobs/#Claude job #"
 }
 
-CACHE_PATHS=""; JOB_PATHS=""
+CACHE_PATHS=""; JOB_PATHS=""; TMP_PATHS=""
 echo "== ElbowRoom $(date '+%F %T') $([ "$DRY" = 1 ] && echo PREVIEW || echo "CLEAN $CATS")"
-ALL="caches logs devcaches xcode simulators worktrees webbuild deps toolcaches claudejobs mole"
+ALL="caches logs devcaches xcode tmpbuilds simulators worktrees webbuild deps toolcaches claudejobs mole"
 RUN=""; for c in $ALL; do want $c && RUN="$RUN $c"; done
 echo "@total $(echo $RUN | wc -w | tr -d ' ')"
 for c in $RUN; do [ "$DRY" = 1 ] && echo "@check $c"; $c; [ "$DRY" = 1 ] || echo "@done $c"; done

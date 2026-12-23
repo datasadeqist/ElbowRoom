@@ -21,7 +21,7 @@ A tiny macOS menu bar app that shows how much disk space you have, how much more
 - **Running hot**: shown only when something is off. Lists a system helper such as `fseventsd` or Spotlight's `mds_stores` using more than 1 GB, any other process using more than 4 GB, or anything above 90% CPU for 3 minutes. **Restart** restarts a stuck system helper (it asks for your password; macOS starts it again). **Quit…** asks one of your own processes to quit, after a confirmation. The menu bar shows "1 hot" while there is something.
 - **Can be freed**: one row per kind of clutter, with its size and a one-line explanation. Click a row to include or skip it; ElbowRoom remembers your choice. Rows with nothing to clean are hidden. A row says when it grew a lot, or when it fills up again within a day of cleaning. Something in use, like Xcode builds during a build, is shown but left alone.
 - **All project copies**: every git worktree, grouped by why it is kept: commits only on this Mac, private files, unsaved work, in use, or ready to remove. Click one to show it in Finder.
-- **Worth a look**: folders over 1 GB that ElbowRoom only measures and never cleans, such as Xcode archives and tool caches still in use.
+- **Worth a look**: folders over 1 GB that ElbowRoom only measures and never cleans, such as Xcode archives, tool caches still in use, and anything else that big in the temporary folder.
 - **Free Up**: cleans the rows you have on, with a progress bar, a check mark per row, and a "Freed X GB" summary at the end.
 - **Options**: warning level, open at login, notifications, automatic cleaning, the cleaning history, your coding projects folder, and an optional [Mole](https://github.com/tw93/Mole) deep clean.
 
@@ -31,7 +31,7 @@ A tiny macOS menu bar app that shows how much disk space you have, how much more
 |---|---|---|
 | Filling fast | full within 12 hours at the current speed | a notification |
 | Low | below your warning level | a notification, and the number turns red |
-| Nearly full | below a third of your warning level, or full within 2 hours and under twice that level | a notification, and the safest rows are cleaned: Xcode builds, download caches and website builds, at most once an hour |
+| Nearly full | below a third of your warning level, or full within 2 hours and under twice that level | a notification, and the safest rows are cleaned: Xcode builds, temporary builds, download caches and website builds, at most once an hour |
 
 **Clean automatically** in Options has three settings. *Safest* (the default) does the above. *All rows* also cleans every row you have on when space is low, at most every 6 hours. *Off* never cleans by itself. A row you turned off is never cleaned automatically.
 
@@ -43,6 +43,7 @@ A tiny macOS menu bar app that shows how much disk space you have, how much more
 | Old logs | Files in `~/Library/Logs` older than 7 days | Diagnostic records only | — |
 | Download caches | npm, npx, Homebrew and pnpm caches | Downloaded again when needed | something is running from the npx cache |
 | Xcode builds | `~/Library/Developer/Xcode/DerivedData` | Rebuilt on the next build. Archives are never touched | Xcode or a build is running |
+| Temporary builds | Xcode and Swift build folders in `/private/tmp`, often left there by coding agents | Rebuilt on the next build | something inside is open, or it changed in the last 4 hours |
 | iPhone simulators | Apps and data inside all simulators, plus simulators for OS versions you no longer have | The simulators stay and start fresh | a simulator is running |
 | Website builds | `.next` build folders next to a `package.json`, in your projects and in GitHub Actions runner folders | Rebuilt on the next build | a process is running in that project (a dev server) |
 | Packages in idle projects | `node_modules` in project copies (git worktrees) untouched for 7 days | `npm install` brings them back | something is running inside |
