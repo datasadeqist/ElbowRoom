@@ -4,12 +4,12 @@
 import AppKit
 import SwiftUI
 import ServiceManagement
+import UserNotifications
 
-let logPath = ("~/Library/Logs/ElbowRoom.log" as NSString).expandingTildeInPath
+let logPath = ("~/Library/Logs/ElbowRoom.log" as NSString).expandingTildeInPath   // every clean, kept
+let previewLogPath = ("~/Library/Logs/ElbowRoom-preview.log" as NSString).expandingTildeInPath   // the last check only
+let historyURL = URL.applicationSupportDirectory.appending(path: "ElbowRoom/history.json")
 let script = Bundle.main.path(forResource: "cleanup", ofType: "sh") ?? ""
-let GB: Int64 = 1_000_000_000
-
-func fmt(_ b: Int64) -> String { ByteCountFormatter.string(fromByteCount: b, countStyle: .decimal) }
 
 struct Category { let key, name, icon, help: String; var needsCode = false }
 let categories: [Category] = [
@@ -30,9 +30,15 @@ let categories: [Category] = [
           help: "Built copies of websites (.next). Rebuilt on the next build. Skipped while a project is running."),
     .init(key: "deps", name: "Packages in idle projects", icon: "cube.box.fill",
           help: "Installed packages (node_modules) in project copies untouched for a week. Reinstalled when you work on them again."),
+    .init(key: "toolcaches", name: "Unused tool caches", icon: "archivebox.fill",
+          help: "Folders in ~/.cache nothing has touched for two weeks. Tools download them again."),
+    .init(key: "claudejobs", name: "Finished Claude jobs", icon: "sparkles",
+          help: "Scratch files, gone for good. Only jobs done 3+ days ago with no unpushed work or private files."),
     .init(key: "mole", name: "Mole deep clean", icon: "wand.and.stars",
           help: "Mole's full cache sweep. May ask to access other apps' data."),
 ]
+/// Rebuilt or downloaded again on their own, so these may be cleaned without asking when the disk is nearly full.
+let safest = ["xcode", "devcaches", "webbuild"]
 
 /// One process from `top`. `mem` is the footprint Activity Monitor shows (RSS from ps misses compressed memory).
 struct ProcSample: Sendable { let pid: Int32; let name: String; let mem: Int64; let cpu: Double; let user: String }
@@ -59,7 +65,8 @@ let ignoredProcs: Set<String> = ["kernel_task", "top", "ElbowRoom"]   // nothing
 
 @MainActor final class Model: ObservableObject {
     @AppStorage("warnGB") var warnGB = 30
-    @AppStorage("autoClean") var autoClean = false
+    @AppStorage("autoMode") var autoMode = "safe"   // off; safe: safest rows when nearly full; all: also every row that is on when low
+    @AppStorage("notify") var notify = true
     @AppStorage("projectDir") var projectDir = ""   // folder with the user's git projects; empty = off
     var hidePanel: () -> Void = {}
     @AppStorage("useMole") var useMole = false
@@ -71,7 +78,8 @@ let ignoredProcs: Set<String> = ["kernel_task", "top", "ElbowRoom"]   // nothing
         openAtLogin = SMAppService.mainApp.status == .enabled
     }
     @AppStorage("skipped") var skippedRaw = ""          // categories the user turned off
-    @AppStorage("lastAuto") var lastAuto = 0.0
+    @AppStorage("lastAuto") var lastAuto = 0.0          // last automatic clean of every row
+    @AppStorage("lastSafeAuto") var lastSafeAuto = 0.0  // last automatic clean of the safest rows
     @AppStorage("samples") var samplesRaw = ""          // "time:free;..." for the trend
 
     @Published var free: Int64 = 0
@@ -92,6 +100,24 @@ let ignoredProcs: Set<String> = ["kernel_task", "top", "ElbowRoom"]   // nothing
     @Published var freedFrom = ""           // "From old logs and download caches"                // menu bar shows "Freed X" for 30 s         // shows the "Freed X" banner until the next clean
     @Published var result = ""
     @Published var showSettings = false
+    @Published var busySizes: [String: Int64] = [:]   // rows skipped because they are in use
+    @Published var worktrees: [Worktree] = []
+    @Published var reviews: [Review] = []
+    @Published var showWorktrees = false
+    @Published var showReviews = false
+    @Published var forecast: Forecast?
+    var history = History.load(historyURL)
+    private var notified = Stage.ok, notifiedAt = 0.0
+
+    init() {
+        let d = UserDefaults.standard
+        if d.string(forKey: "autoMode") == nil, d.bool(forKey: "autoClean") { d.set("all", forKey: "autoMode") }   // 1.0 setting
+        if !d.bool(forKey: "jobsOffByDefault") {
+            d.set(true, forKey: "jobsOffByDefault")
+            d.set([d.string(forKey: "skipped") ?? "", "claudejobs"].filter { !$0.isEmpty }.joined(separator: ","), forKey: "skipped")
+        }
+    }
+
     @Published var hogs: [Hog] = []
     private var hotChecks: [Int32: Int] = [:]   // checks in a row each process was over cpuLimit
     private var sampling = false
@@ -216,20 +242,21 @@ let ignoredProcs: Set<String> = ["kernel_task", "top", "ElbowRoom"]   // nothing
     var selected: [Category] { visible.filter { isOn($0.key) } }
     var selectedBytes: Int64 { selected.reduce(0) { $0 + (sizes[$1.key] ?? 0) } }
 
-    /// Bytes per day the disk is filling, from samples over the last 2 days (nil if too little data).
-    var fillRate: Double? {
+    var trend: String { forecast?.text() ?? "Steady" }
+    var stageNow: Stage { stage(free: free, warn: Int64(warnGB) * GB, hoursLeft: forecast?.hoursLeft) }
+
+    /// What grew most in the last day, e.g. "Xcode builds +90 GB in 5 hours".
+    var topGrower: String? {
         let now = Date().timeIntervalSince1970
-        let pts = samplesRaw.split(separator: ";").compactMap { p -> (Double, Double)? in
-            let f = p.split(separator: ":"); guard f.count == 2, let t = Double(f[0]), let v = Double(f[1]) else { return nil }
-            return (t, v)
-        }.filter { now - $0.0 < 2 * 86400 }
-        guard let first = pts.first, now - first.0 > 6 * 3600 else { return nil }
-        return (first.1 - Double(free)) / (now - first.0) * 86400
+        guard let top = (history.all.last?.sizes.keys.compactMap { k in history.growth(k, now: now).map { (k, $0) } })?
+            .max(by: { $0.1.bytes < $1.1.bytes }) else { return nil }
+        return "\(categories.first { $0.key == top.0 }?.name ?? top.0) \(History.text(top.1))"
     }
-    var trend: String {
-        guard let r = fillRate, r > Double(GB) else { return "Steady" }
-        let days = Double(free) / r
-        return "Filling about \(fmt(Int64(r))) a day" + (days < 30 ? ", full in about \(max(1, Int(days))) days" : "")
+    /// The row's explanation, led by what is worth knowing today.
+    func subtitle(_ c: Category) -> String {
+        if history.refills(c.key) { return "Fills up again within a day of cleaning. " + c.help }
+        if let g = history.growth(c.key, now: Date().timeIntervalSince1970) { return History.text(g) + ". " + c.help }
+        return c.help
     }
 
     func refreshFree() {
@@ -238,13 +265,57 @@ let ignoredProcs: Set<String> = ["kernel_task", "top", "ElbowRoom"]   // nothing
         let now = Date().timeIntervalSince1970
         var s = samplesRaw.split(separator: ";").map(String.init)
         let lastT = s.last.flatMap { Double($0.split(separator: ":")[0]) } ?? 0
-        if now - lastT > 1800 {   // one sample every 30 min, keep a week
-            s.append("\(Int(now)):\(free)"); samplesRaw = s.suffix(336).joined(separator: ";")
+        if now - lastT > 590 {   // one sample every 10 min, keep two days
+            s.append("\(Int(now)):\(free)"); s = s.suffix(300); samplesRaw = s.joined(separator: ";")
         }
+        forecast = Forecast(s.compactMap { p in
+            let f = p.split(separator: ":"); guard f.count == 2, let t = Double(f[0]), let v = Double(f[1]) else { return nil }
+            return Sample(t: t, free: v)
+        } + [Sample(t: now, free: Double(free))])
         onChange()
-        if low && autoClean && !cleaning && now - lastAuto > 6 * 3600 {
-            lastAuto = now; clean(auto: true)
+        react(now)
+    }
+
+    /// Alerts and automatic cleaning, by how serious it is.
+    private func react(_ now: Double) {
+        guard !cleaning else { return }
+        let st = stageNow
+        alert(st, now)
+        if autoMode == "all" && st >= .low && now - lastAuto > 6 * 3600 {
+            lastAuto = now; clean(auto: categories.map(\.key).filter(isOn))
+        } else if autoMode != "off" && st == .critical && now - lastSafeAuto > 3600 {
+            lastSafeAuto = now; clean(auto: safest.filter(isOn))
         }
+    }
+
+    /// One notification when it gets worse, then a reminder every 6 hours while it lasts.
+    private func alert(_ st: Stage, _ now: Double) {
+        if st == .ok { if now - notifiedAt > 3 * 3600 { notified = .ok }; return }
+        guard notify, st > notified || now - notifiedAt > 6 * 3600 else { return }
+        notified = st; notifiedAt = now
+        let title = switch st {
+        case .critical: "Almost out of space: \(fmt(free)) left"
+        case .low: "Low on space: \(fmt(free)) left"
+        default: "Your disk is filling fast"
+        }
+        send(title, [forecast.map { $0.text() + "." }, topGrower.map { "Growing most: \($0)." },
+                     selectedBytes >= GB ? "ElbowRoom can free \(fmt(selectedBytes))." : nil])
+    }
+    func send(_ title: String, _ body: [String?]) {
+        guard notify else { return }
+        let c = UNMutableNotificationContent()
+        c.title = title; c.body = body.compactMap { $0 }.joined(separator: " "); c.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "space", content: c, trigger: nil))
+    }
+    func askToNotify() {
+        guard notify else { return }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    /// Checks sizes in the background, so there is something to compare with: every 4 hours, hourly when it gets tight.
+    func scanIfDue() {
+        let every: Double = stageNow == .ok ? 4 * 3600 : 3600
+        if scannedAt.map({ Date().timeIntervalSince($0) > every }) ?? true { scan() }
     }
 
     /// Lets the user pick their projects folder. Picking it in the standard dialog is what grants access.
@@ -278,8 +349,12 @@ let ignoredProcs: Set<String> = ["kernel_task", "top", "ElbowRoom"]   // nothing
     func scan() {
         guard !scanning, !cleaning else { return }
         scanning = true; progress = 0; checking = ""
-        var found: [String: Int64] = [:], total = 1.0, done = 0.0
-        scanProcess = run(env: ["DRY": "1"], line: { [self] l in
+        var found: [String: Int64] = [:], busy: [String: Int64] = [:], total = 1.0, done = 0.0
+        var trees: [Worktree] = [], big: [Review] = []
+        scanProcess = run(env: ["DRY": "1"], log: LogSink(path: previewLogPath), line: { [self] l in
+            let f = l.split(separator: "\t").map(String.init)
+            if f.count == 4, f[0] == "@wt" { trees.append(Worktree(kind: f[1], path: f[2], reason: f[3])); return }
+            if f.count == 4, f[0] == "@review", let kb = Int64(f[2]) { big.append(Review(name: f[1], bytes: kb * 1024, path: f[3])); return }
             let p = l.split(separator: " ")
             guard p.count >= 2 else { return }
             switch p[0] {
@@ -289,26 +364,33 @@ let ignoredProcs: Set<String> = ["kernel_task", "top", "ElbowRoom"]   // nothing
                 checking = categories.first { $0.key == p[1] }?.name ?? ""
             case "@est" where p.count == 3:
                 if let kb = Int64(p[2]) { found[String(p[1])] = kb * 1024; sizes[String(p[1])] = kb * 1024 }  // show as it arrives
+            case "@busy" where p.count == 3: if let kb = Int64(p[2]) { busy[String(p[1])] = kb * 1024 }
             default: break
             }
         }) { [self] in
             if scanning {
-                sizes = found; scannedAt = Date()
+                sizes = found; busySizes = busy; scannedAt = Date()
+                worktrees = Worktree.sorted(trees); reviews = big.sorted { $0.bytes > $1.bytes }
+                var all = found.merging(busy) { $1 }
+                for b in big { all[b.name] = b.bytes }
+                history.add(Snapshot(t: Date().timeIntervalSince1970, free: free, sizes: all)); history.save(historyURL)
                 sizesRaw = found.map { "\($0.key)=\($0.value)" }.joined(separator: ",")
             }
             scanning = false; progress = 1; checking = ""; scanProcess = nil; onChange()
         }
     }
 
-    func clean(auto: Bool = false) {
+    /// Cleans the rows that are on, or `auto`: the rows picked by `react`.
+    func clean(auto: [String]? = nil) {
         guard !cleaning else { return }
-        scanProcess?.terminate(); scanning = false
-        let keys = auto ? categories.map(\.key).filter(isOn) : selected.map(\.key)
+        let keys = auto ?? selected.map(\.key)
         guard !keys.isEmpty else { return }
-        let before = free
+        scanProcess?.terminate(); scanning = false
+        let before = free, was = sizes
+        let log = LogSink(path: logPath, append: true)
         cleaning = true; finished = false; step = "Starting"; stepKey = ""; result = ""
         cleanedKeys = []; cleanTotal = keys.count; onChange()
-        _ = run(env: ["CATS": keys.joined(separator: ",")], line: { [self] l in
+        _ = run(env: ["CATS": keys.joined(separator: ",")], log: log, line: { [self] l in
             let p = l.split(separator: " "); guard p.count == 2 else { return }
             let key = String(p[1])
             switch p[0] {
@@ -318,11 +400,18 @@ let ignoredProcs: Set<String> = ["kernel_task", "top", "ElbowRoom"]   // nothing
             default: break
             }
         }) { [self] in
-            cleaning = false; step = ""; stepKey = ""; refreshFree()
-            result = (auto ? "Cleaned automatically. " : "") + "Freed \(fmt(max(0, free - before)))"
+            step = ""; stepKey = ""; refreshFree(); cleaning = false
+            let freed = max(0, free - before)
+            result = (auto != nil ? "Cleaned automatically. " : "") + "Freed \(fmt(freed))"
+            LogSink.append(result + "\n", to: logPath)
+            if auto != nil && freed >= GB { send("Freed \(fmt(freed)) automatically", ["\(fmt(free)) is free now."]) }
             let names = categories.filter { cleanedKeys.contains($0.key) }.map { $0.name.lowercased() }
             freedFrom = names.isEmpty ? "" : "From " + ListFormatter.localizedString(byJoining: names)
             for k in cleanedKeys { sizes[k] = 0 }   // already freed; the re-check below fills in what is left
+            history.add(Snapshot(t: Date().timeIntervalSince1970, free: free,
+                                 sizes: Dictionary(uniqueKeysWithValues: cleanedKeys.map { ($0, Int64(0)) }),
+                                 cleaned: was.filter { cleanedKeys.contains($0.key) }))
+            history.save(historyURL)
             finished = true; justFinished = true; onChange()
             DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in self?.justFinished = false; self?.onChange() }
             scannedAt = nil; scan()
@@ -330,7 +419,7 @@ let ignoredProcs: Set<String> = ["kernel_task", "top", "ElbowRoom"]   // nothing
     }
 
     /// Runs the script; output goes to the log and, line by line, to `line` on the main actor.
-    private func run(env: [String: String], line: @escaping (String) -> Void, done: @escaping () -> Void) -> Process? {
+    private func run(env: [String: String], log: LogSink, line: @escaping (String) -> Void, done: @escaping () -> Void) -> Process? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
         p.arguments = [script]
@@ -338,7 +427,7 @@ let ignoredProcs: Set<String> = ["kernel_task", "top", "ElbowRoom"]   // nothing
         e["PROJECT_DIR"] = projectDir; e["MOLE"] = useMole ? "1" : "0"
         p.environment = e.merging(env) { $1 }
         let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
-        let log = LogSink(path: logPath)
+        p.qualityOfService = .utility
         let buf = LineBuffer()
         pipe.fileHandleForReading.readabilityHandler = { h in
             let d = h.availableData; guard !d.isEmpty else { return }
@@ -364,9 +453,20 @@ let ignoredProcs: Set<String> = ["kernel_task", "top", "ElbowRoom"]   // nothing
 final class LogSink: @unchecked Sendable {
     private let lock = NSLock()
     private var handle: FileHandle?
-    init(path: String) {
-        FileManager.default.createFile(atPath: path, contents: nil)
+    /// Starts the file over, or with `append` keeps it, moving it aside once it passes 1 MB.
+    init(path: String, append: Bool = false) {
+        let fm = FileManager.default
+        let size = (try? fm.attributesOfItem(atPath: path)[.size] as? Int) ?? 0
+        if append && size > 1_000_000 {
+            let old = path.replacingOccurrences(of: ".log", with: "-old.log")
+            try? fm.removeItem(atPath: old); try? fm.moveItem(atPath: path, toPath: old)
+        }
+        if !append || !fm.fileExists(atPath: path) { fm.createFile(atPath: path, contents: nil) }
         handle = FileHandle(forWritingAtPath: path)
+        if append { _ = try? handle?.seekToEnd() }
+    }
+    static func append(_ s: String, to path: String) {
+        let l = LogSink(path: path, append: true); _ = l.write(Data(s.utf8)); l.close()
     }
     /// Appends `d`; false once the log is closed. A failed write is ignored, never fatal.
     func write(_ d: Data) -> Bool {
@@ -494,8 +594,14 @@ struct Panel: View {
             }.padding(.horizontal, 8)
             Text(m.low ? "Below \(m.warnGB) GB. Free up some space." : "\(fmt(m.total - m.free)) used of \(fmt(m.total)) · \(m.trend)")
                 .font(.system(size: 11)).foregroundStyle(m.low ? .red : .secondary)
-                .padding(.horizontal, 8).padding(.bottom, 2)
+                .padding(.horizontal, 8)
+            if m.low, let f = m.forecast { note(f.text() + ".") }
+            if let g = m.topGrower { note("Growing most: \(g)") }
         }
+    }
+
+    func note(_ t: String) -> some View {
+        Text(t).font(.system(size: 11)).foregroundStyle(.secondary).padding(.horizontal, 8)
     }
 
     func legend(_ c: Color, _ t: String) -> some View {
@@ -539,7 +645,7 @@ struct Panel: View {
             }.padding(.horizontal, 8).padding(.top, 4)
             ForEach(m.visible, id: \.key) { c in
                 let on = m.isOn(c.key)
-                Row(icon: c.icon, on: on, title: c.name, subtitle: c.help,
+                Row(icon: c.icon, on: on, title: c.name, subtitle: m.subtitle(c),
                     action: m.cleaning ? nil : { m.toggle(c.key) }) {
                     if m.cleaning && m.cleanedKeys.contains(c.key) {
                         Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
@@ -549,6 +655,29 @@ struct Panel: View {
                     } else {
                         Text(fmt(m.sizes[c.key] ?? 0)).font(.system(size: 12)).monospacedDigit()
                             .foregroundStyle(on && !m.cleaning ? .primary : .secondary)
+                    }
+                }
+                .help(c.help)
+            }
+            ForEach(categories.filter { (m.busySizes[$0.key] ?? 0) >= GB }, id: \.key) { c in
+                Row(icon: c.icon, title: c.name, subtitle: "In use right now, so it is left alone.") {
+                    Text(fmt(m.busySizes[c.key] ?? 0)).font(.system(size: 12)).foregroundStyle(.secondary).monospacedDigit()
+                }
+            }
+            if !m.worktrees.isEmpty {
+                disclosure("folder.badge.questionmark", "All project copies", Worktree.summary(m.worktrees), $m.showWorktrees)
+                if m.showWorktrees {
+                    list(m.worktrees.count) {
+                        ForEach(m.worktrees) { w in item(w.name, w.reason, "", w.path) }
+                    }
+                }
+            }
+            if !m.reviews.isEmpty {
+                disclosure("eye", "Worth a look", "Big folders ElbowRoom never cleans: "
+                           + m.reviews.prefix(2).map { "\($0.name) \(fmt($0.bytes))" }.joined(separator: ", "), $m.showReviews)
+                if m.showReviews {
+                    list(m.reviews.count) {
+                        ForEach(m.reviews) { v in item(v.name, (v.path as NSString).abbreviatingWithTildeInPath, fmt(v.bytes), v.path) }
                     }
                 }
             }
@@ -602,6 +731,31 @@ struct Panel: View {
         .padding(.bottom, 4)
     }
 
+    func disclosure(_ icon: String, _ title: String, _ sub: String, _ open: Binding<Bool>) -> some View {
+        Row(icon: icon, title: title, subtitle: sub, action: { open.wrappedValue.toggle() }) {
+            Image(systemName: open.wrappedValue ? "chevron.down" : "chevron.right")
+                .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+        }
+        .accessibilityAddTraits(.isButton)
+    }
+    func list(_ count: Int, @ViewBuilder _ rows: () -> some View) -> some View {
+        ScrollView { VStack(alignment: .leading, spacing: 0, content: rows) }
+            .frame(height: min(CGFloat(count) * 34, 170)).padding(.leading, 36)
+    }
+    /// One line in a list. A click shows the folder in Finder.
+    func item(_ title: String, _ sub: String, _ trailing: String, _ path: String) -> some View {
+        Button { m.hidePanel(); NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(title).font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+                    Text(sub).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 6)
+                Text(trailing).font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
+            }.frame(height: 34).padding(.trailing, 8).contentShape(Rectangle())
+        }.buttonStyle(.plain).help("Show in Finder: \(path)")
+    }
+
     var options: some View {
         VStack(alignment: .leading, spacing: 2) {
             header("Options")
@@ -612,8 +766,21 @@ struct Panel: View {
             }
             toggleRow("power", "Open at login", "Start ElbowRoom when you log in.",
                       Binding(get: { m.openAtLogin }, set: { m.setOpenAtLogin($0) }))
-            toggleRow("arrow.triangle.2.circlepath", "Clean automatically",
-                      "When space runs low, at most every 6 hours.", $m.autoClean)
+            toggleRow("bell", "Notify me", "When the disk is filling fast or nearly full.", $m.notify)
+            Row(icon: "arrow.triangle.2.circlepath", on: m.autoMode != "off", title: "Clean automatically",
+                subtitle: m.autoMode == "off" ? "Never." : m.autoMode == "safe"
+                    ? "Only builds and download caches, when nearly full."
+                    : "Every row that is on, when space runs low.") {
+                Picker("", selection: $m.autoMode) {
+                    Text("Off").tag("off"); Text("Safest").tag("safe"); Text("All rows").tag("all")
+                }.labelsHidden().fixedSize().controlSize(.small)
+            }
+            Row(icon: "clock.arrow.circlepath", title: "Cleaning history", subtitle: "What was removed, and when.") {
+                Button("Open") {
+                    LogSink.append("", to: logPath)   // make sure there is a file to open
+                    m.hidePanel(); NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
+                }.buttonStyle(.glass).controlSize(.small)
+            }
             Row(icon: "chevron.left.forwardslash.chevron.right", on: !m.projectDir.isEmpty, title: "Coding projects",
                 subtitle: m.projectDir.isEmpty ? "Off" : (m.projectDir as NSString).abbreviatingWithTildeInPath) {
                 if m.projectDir.isEmpty {
@@ -629,6 +796,7 @@ struct Panel: View {
         .padding(.bottom, 4)
         .onChange(of: m.useMole) { m.scannedAt = nil; m.scan() }
         .onChange(of: m.warnGB) { m.refreshFree() }
+        .onChange(of: m.notify) { m.askToNotify() }
     }
 
     func toggleRow(_ icon: String, _ title: String, _ sub: String, _ b: Binding<Bool>) -> some View {
@@ -650,7 +818,7 @@ final class AnchoredPanel: NSPanel {
     override func cancelOperation(_ sender: Any?) { orderOut(nil) }   // Esc
 }
 
-@MainActor final class App: NSObject, NSApplicationDelegate {
+@MainActor final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let model = Model()
     var panel: AnchoredPanel!
@@ -669,10 +837,20 @@ final class AnchoredPanel: NSPanel {
         item.button?.target = self; item.button?.action = #selector(toggle)
         model.onChange = { [weak self] in self?.updateButton() }
         model.hidePanel = { [weak self] in self?.close() }
+        UNUserNotificationCenter.current().delegate = self
+        model.askToNotify()
         model.refreshFree(); model.scan(); model.checkProcesses(minute: true)
         Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-            DispatchQueue.main.async { self?.model.refreshFree(); self?.model.checkProcesses(minute: true) }
+            DispatchQueue.main.async { self?.model.refreshFree(); self?.model.scanIfDue(); self?.model.checkProcesses(minute: true) }
         }
+    }
+
+    // A click on a notification opens the panel.
+    nonisolated func userNotificationCenter(_ c: UNUserNotificationCenter, didReceive r: UNNotificationResponse) async {
+        await MainActor.run { if !panel.isVisible { open() } }
+    }
+    nonisolated func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification) async -> UNNotificationPresentationOptions {
+        [.banner, .sound]
     }
 
     func updateButton() {
@@ -700,7 +878,7 @@ final class AnchoredPanel: NSPanel {
             title.append(NSAttributedString(attachment: att))
         }
         b.attributedTitle = title
-        b.toolTip = "\(fmt(model.free)) empty" + (can >= 1 ? ", about \(fmt(model.selectedBytes)) more can be freed" : "")
+        b.toolTip = "\(fmt(model.free)) empty. \(model.trend)" + (can >= 1 ? ", about \(fmt(model.selectedBytes)) more can be freed" : "")
             + (hot > 0 ? ". Running hot: " + model.hogs.map(\.name).joined(separator: ", ") : "")
     }
 
@@ -749,8 +927,12 @@ final class AnchoredPanel: NSPanel {
     }
 }
 
-let app = NSApplication.shared
-let delegate = MainActor.assumeIsolated { App() }
-app.delegate = delegate
-app.setActivationPolicy(.accessory)
-app.run()
+@main struct Main {
+    @MainActor static let delegate = App()   // NSApplication does not keep its delegate alive
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory)
+        app.run()
+    }
+}
