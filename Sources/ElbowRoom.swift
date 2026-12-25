@@ -102,6 +102,7 @@ let ignoredProcs: Set<String> = ["kernel_task", "top", "ElbowRoom"]   // nothing
     @Published var freedFrom = ""           // "From old logs and download caches"                // menu bar shows "Freed X" for 30 s         // shows the "Freed X" banner until the next clean
     @Published var result = ""
     @Published var showSettings = false
+    @Published var maxHeight: CGFloat = 800   // tallest the panel may be; set from the screen when it opens
     @Published var busySizes: [String: Int64] = [:]   // rows skipped because they are in use
     @Published var worktrees: [Worktree] = []
     @Published var reviews: [Review] = []
@@ -543,11 +544,18 @@ struct Panel: View {
         VStack(alignment: .leading, spacing: 6) {
             storage
             Divider().padding(.horizontal, 8)
-            if !m.showSettings && !m.hogs.isEmpty {
-                running
-                Divider().padding(.horizontal, 8)
+            // Only this part scrolls, so the button and the menu rows below it are always on screen.
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    if !m.showSettings && !m.hogs.isEmpty {
+                        running
+                        Divider().padding(.horizontal, 8)
+                    }
+                    if m.showSettings { options } else { cleanup }
+                }
             }
-            if m.showSettings { options } else { cleanup }
+            .scrollBounceBehavior(.basedOnSize)
+            if !m.showSettings { cleanAction }
             Divider().padding(.horizontal, 8)
             PlainRow(title: m.showSettings ? "Done" : "Options…") { m.showSettings.toggle() }
             PlainRow(title: "Storage Settings…") {
@@ -557,6 +565,7 @@ struct Panel: View {
         }
         .padding(6)
         .frame(width: 310)
+        .frame(maxHeight: m.maxHeight)
         .glassEffect(.regular, in: .rect(cornerRadius: 16))
         // The shadow follows the rounded glass; the window's own shadow would be square.
         .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
@@ -694,43 +703,52 @@ struct Panel: View {
                 Text("Nothing to clean right now.").font(.system(size: 12)).foregroundStyle(.secondary)
                     .padding(.horizontal, 8).padding(.vertical, 4)
             }
-            if m.cleaning {
-                VStack(alignment: .leading, spacing: 5) {
-                    ProgressView(value: Double(m.cleanedKeys.count), total: Double(max(m.cleanTotal, 1)))
-                        .animation(.easeOut(duration: 0.3), value: m.cleanedKeys.count)
-                    Text("Step \(min(m.cleanedKeys.count + 1, max(m.cleanTotal, 1))) of \(max(m.cleanTotal, 1)) · \(m.step)")
-                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-                }.padding(.horizontal, 8).padding(.top, 6)
-            } else if m.finished && !m.result.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "checkmark.circle.fill").font(.system(size: 18)).foregroundStyle(.green)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(m.result).font(.system(size: 13, weight: .semibold))
-                        if !m.freedFrom.isEmpty {
-                            Text(m.freedFrom).font(.system(size: 11)).foregroundStyle(.secondary)
-                        }
-                    }
-                    Spacer()
-                }
-                .padding(10)
-                .background(RoundedRectangle(cornerRadius: 10).fill(Color.green.opacity(0.12)))
-                .padding(.horizontal, 8).padding(.top, 6)
-                .transition(.opacity)
-            }
-            if (!m.visible.isEmpty || m.cleaning) && !m.cleaning {
-                Button { m.clean() } label: {
-                    HStack(spacing: 6) {
-                        if m.selected.isEmpty { Text("Select something to clean") }
-                        else { Text("Free Up \(fmt(m.selectedBytes))") }
-                    }.frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.glassProminent).controlSize(.large)
-                .tint(m.low ? .red : .accentColor)
-                .disabled(m.cleaning || m.selected.isEmpty)
-                .padding(.horizontal, 8).padding(.top, 6)
-            }
         }
         .padding(.bottom, 4)
+    }
+
+    /// Progress, result and the Free Up button. Stays below the scrolling rows.
+    @ViewBuilder var cleanAction: some View {
+        if m.cleaning || m.finished && !m.result.isEmpty || !m.visible.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                if m.cleaning {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ProgressView(value: Double(m.cleanedKeys.count), total: Double(max(m.cleanTotal, 1)))
+                            .animation(.easeOut(duration: 0.3), value: m.cleanedKeys.count)
+                        Text("Step \(min(m.cleanedKeys.count + 1, max(m.cleanTotal, 1))) of \(max(m.cleanTotal, 1)) · \(m.step)")
+                            .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    }.padding(.horizontal, 8).padding(.top, 6)
+                } else if m.finished && !m.result.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill").font(.system(size: 18)).foregroundStyle(.green)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(m.result).font(.system(size: 13, weight: .semibold))
+                            if !m.freedFrom.isEmpty {
+                                Text(m.freedFrom).font(.system(size: 11)).foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.green.opacity(0.12)))
+                    .padding(.horizontal, 8).padding(.top, 6)
+                    .transition(.opacity)
+                }
+                if (!m.visible.isEmpty || m.cleaning) && !m.cleaning {
+                    Button { m.clean() } label: {
+                        HStack(spacing: 6) {
+                            if m.selected.isEmpty { Text("Select something to clean") }
+                            else { Text("Free Up \(fmt(m.selectedBytes))") }
+                        }.frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.glassProminent).controlSize(.large)
+                    .tint(m.low ? .red : .accentColor)
+                    .disabled(m.cleaning || m.selected.isEmpty)
+                    .padding(.horizontal, 8).padding(.top, 6)
+                }
+            }
+            .padding(.bottom, 4)
+        }
     }
 
     func disclosure(_ icon: String, _ title: String, _ sub: String, _ open: Binding<Bool>) -> some View {
@@ -905,6 +923,7 @@ final class AnchoredPanel: NSPanel {
     func open() {
         guard let b = item.button, let w = b.window, let screen = w.screen else { return }
         model.refreshFree(); model.scanIfStale(); model.checkProcesses(); model.showSettings = false
+        model.maxHeight = screen.visibleFrame.height - 10   // 4 below the menu bar, 6 above the bottom edge
         let icon = w.convertToScreen(b.convert(b.bounds, to: nil))
         let width: CGFloat = 310
         // The window is shadowRoom bigger on every side than the visible glass.
